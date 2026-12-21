@@ -14,9 +14,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
 import java.net.HttpURLConnection
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.URL
+import android.net.wifi.WifiManager
 
-const val BASE = "http://192.168.122.1:8080/sony/camera"
 
 class LiveView(c: Context) : View(c) {
     @Volatile var bmp: Bitmap? = null
@@ -32,14 +35,18 @@ class LiveView(c: Context) : View(c) {
     private val recP = Paint().apply { color = Color.RED; isAntiAlias = true }
     private val box = Paint().apply { color = Color.YELLOW; style = Paint.Style.STROKE; strokeWidth = 4f }
     val ratios = floatArrayOf(0f, 2.39f, 1.78f, 1.85f, 1.33f)
-    private val t = Paint().apply { color = Color.WHITE; textSize = 42f; isAntiAlias = true; textAlign = Paint.Align.CENTER }
+    private val t = Paint().apply { color = Color.WHITE; textSize = 32f; isAntiAlias = true; textAlign = Paint.Align.CENTER }
     private val line = Paint().apply { color = Color.argb(160, 255, 255, 255); strokeWidth = 2f }
     private val dim = Paint().apply { color = Color.argb(170, 0, 0, 0) }
 
     override fun onDraw(cv: Canvas) {
         cv.drawColor(Color.BLACK)
         val b = bmp
-        if (b == null) { cv.drawText(msg, width / 2f, height / 2f, t); return }
+        if (b == null) {
+            val lines = msg.split("\n").flatMap { it.chunked(55) }
+            lines.forEachIndexed { i, ln -> cv.drawText(ln, width / 2f, height / 2f + (i - lines.size / 2) * 44f, t) }
+            return
+        }
         val s = minOf(width / b.width.toFloat(), height / b.height.toFloat())
         val dw = b.width * s; val dh = b.height * s
         val l = (width - dw) / 2; val tp = (height - dh) / 2
@@ -76,6 +83,7 @@ class MainActivity : Activity() {
     lateinit var view: LiveView
     @Volatile var running = false
     @Volatile var net: Network? = null
+    @Volatile var base = ""
     @Volatile var recording = false
     var cb: ConnectivityManager.NetworkCallback? = null
     var zebra = false; var peak = false; var fcolor = false
@@ -130,7 +138,7 @@ class MainActivity : Activity() {
     override fun onPause() { super.onPause(); stop() }
 
     fun rpc(n: Network, method: String, vararg params: Any): JSONObject {
-        val c = n.openConnection(URL(BASE)) as HttpURLConnection
+        val c = n.openConnection(URL("$base/camera")) as HttpURLConnection
         c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 5000; c.readTimeout = 10000
         c.outputStream.write(JSONObject().put("method", method).put("params", JSONArray().also { a -> params.forEach { a.put(it) } }).put("id", 1).put("version", "1.0").toString().toByteArray())
         return JSONObject(c.inputStream.bufferedReader().readText())
@@ -168,8 +176,44 @@ class MainActivity : Activity() {
         }
     }
 
+    fun discover(n: Network, log: StringBuilder): String? {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val lock = wm.createMulticastLock("ssdp"); lock.acquire()
+            val sock = DatagramSocket()
+            try {
+                n.bindSocket(sock); sock.soTimeout = 2500
+                val q = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n" +
+                    "ST: urn:schemas-sony-com:service:ScalarWebAPI:1\r\n\r\n").toByteArray()
+                sock.send(DatagramPacket(q, q.size, InetAddress.getByName("239.255.255.250"), 1900))
+                val buf = ByteArray(2048); val pk = DatagramPacket(buf, buf.size); sock.receive(pk)
+                val loc = Regex("LOCATION:\\s*(\\S+)", RegexOption.IGNORE_CASE).find(String(buf, 0, pk.length))?.groupValues?.get(1)
+                if (loc != null) {
+                    val c = n.openConnection(URL(loc)) as HttpURLConnection
+                    c.connectTimeout = 4000; c.readTimeout = 4000
+                    val xml = c.inputStream.bufferedReader().readText()
+                    val u = Regex("ActionList_URL>\\s*([^<\\s]+)").find(xml)?.groupValues?.get(1)
+                    if (u != null) { log.append("Found: $u\n"); return u.trimEnd('/') }
+                }
+            } finally { sock.close(); lock.release() }
+        } catch (e: Exception) { log.append("Discovery: ${e.message}\n") }
+        for (u in listOf("http://192.168.122.1:8080/sony", "http://192.168.122.1:10000/sony")) {
+            try { base = u; rpc(n, "getVersions"); return u }
+            catch (e: Exception) { log.append("${u.substringAfter("//").substringBefore("/")}: ${e.message?.substringAfterLast(": ")}\n") }
+        }
+        return null
+    }
+
     fun run(n: Network) {
         try {
+            val log = StringBuilder()
+            val found = discover(n, log)
+            if (found == null) {
+                running = false; view.bmp = null
+                view.msg = "Camera not reachable\n$log\nCamera: Ctrl w/ Smartphone, on the shooting screen"
+                view.postInvalidate(); return
+            }
+            base = found
             try { rpc(n, "startRecMode"); Thread.sleep(1500) } catch (_: Exception) {}
             val r = rpc(n, "startLiveview")
             val url = r.getJSONArray("result").getString(0)
@@ -188,7 +232,7 @@ class MainActivity : Activity() {
                 }
             }
         } catch (e: Exception) {
-            if (running) { view.bmp = null; view.msg = "Failed: ${e.message}. Set camera to Ctrl w/ Smartphone."; view.postInvalidate() }
+            if (running) { view.bmp = null; view.msg = "Failed: ${e.message}\nAPI: $base"; view.postInvalidate() }
         }
     }
 
